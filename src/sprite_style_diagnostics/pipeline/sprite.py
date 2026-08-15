@@ -5,30 +5,223 @@ import sprite_style_diagnostics.visualization_utils as vis
 from sprite_style_diagnostics.constants import weighted_adjacencies
 
 import numpy as np
+from PIL import Image
 from helmlab import Helmlab
 hl = Helmlab()
 
 class SpriteCorpus:
-    """Holds all image arrays in contiguous memory for high-speed vectorization."""
-    def __init__(self, srgb_batch: np.ndarray, id_batch: np.ndarray, palette_batch: np.ndarray):
-        self.srgb = srgb_batch  # (B, H, W, 4)
-        self.ids = id_batch  # Shape: (B, H, W)
-        self.palettes = palette_batch  # Shape: (B, N_max, 3)
+    """Holds all sprite data in contiguous memory for high-speed vectorization."""
+    @dataclass(frozen=True, slots=True)
+    class PaletteCorpus:
+        """
+        Holds the palettes of sprites in batch form.
+        In a palette, each color is assigned an id.
+        """
+        palette_sizes: np.ndarray  # (B,). need to keep track of # of colors per palette
+        rgbs: np.ndarray  # (B, N, 3), uint8 [0-255]
+        counts: np.ndarray  # (B, N,), # of pixels per color
+        boundaries: np.ndarray  # (B, N,), uint8; # of heterogenous adjacencies per color
 
-    def compute_all_spatial_adjacencies(self) -> np.ndarray:
-        """Runs vectorized matrix ops across all sprites at once."""
-        center = self.ids[:, :, :-1]
-        right  = self.ids[:, :, 1:]
-        
-        valid = (center != -1) & (right != -1) & (center != right)
-        return adj_matrices
+        @cached_property
+        def labgens(self) -> np.ndarray:
+            """Return palettes in helmlab-gen space."""
+            lab = hl.gen.from_srgb(self.rgbs / 255.0)
+            lab.flags.writeable = False
+            return lab
 
-class Sprite:
+        @cached_property
+        def lchgens(self) -> np.ndarray:
+            """Return palettes in helmlch-gen space."""
+            lch = np.copy(self.labgens)
+            lch[..., 1] = np.hypot(self.labgens[..., 1], self.labgens[..., 2])
+            lch[..., 2] = np.degrees(np.arctan2(self.labgens[..., 2], self.labgens[..., 1])) % 360.0
+            lch.flags.writeable = False
+            return lch
+
+        @cached_property
+        def labmetrics(self) -> np.ndarray:
+            """Return palettes in helmlab-metric space."""
+            lab = hl.metric.from_srgb(self.rgbs / 255.0)
+            lab.flags.writeable = False
+            return lab
+
+        @cached_property
+        def coverages(self) -> np.ndarray:
+            """Each color's proportion of pixels [0-1]."""
+            total_counts = np.maximum(np.sum(self.counts, axis=1, keepdims=True), 1)
+            coverages = self.counts / total_counts
+            coverages.flags.writeable = False
+            return coverages
+
+    def __init__(self, imgs: list[Image.Image], names=None, group_idxs=None, max_palette_size: int=64):
+        if max_palette_size < 1:
+            raise ValueError(f"max_palette_size of {max_palette_size} must be positive.")
+        if not imgs:
+            raise ValueError("Input sprite list cannot be empty.")
+
+        unique_dims = {img.size for img in imgs}
+        if len(unique_dims) > 1:
+            raise ValueError(f"""
+                All input sprites must have the same H and W until further notice. 
+                Found varying dimensions: {unique_dims}""")
+        dims = np.array([img.size for img in imgs])
+        self.max_is, self.max_js = dims[:, 0], dims[:, 1]
+        self.corpus_size = len(imgs)
+
+        # initialize image arrays. Names and groups are optional
+        self.srgb_arrs = np.asarray(imgs)  # (B, H, W, C)
+
+        self.names = (  # (B,)
+            np.array([str(i) for i in range(self.corpus_size)])
+            if group_idxs is None else names
+        )
+        self.group_idxs = (  # (B,)
+            np.zeros(self.corpus_size, dtype=np.int32)
+            if group_idxs is None else group_idxs
+        )
+        self.max_palette_size = max_palette_size
+
+        self.opaque_masks = self.srgb_arrs[:, :, :, 3] != 0  # (B, W, H)
+        self._compute_palettes()
+
+    def _compute_palettes(self):
+        self.id_arrs = np.full_like(self.opaque_masks, -1, dtype=np.int32)
+
+        palette_sizes = []
+        rgbs = []
+        counts = []
+        boundaries = []
+
+        for b in range(self.corpus_size):
+            opaque_mask_b = self.opaque_masks[b]
+            opaque_pixels_b = self.srgb_arrs[b][opaque_mask_b][:, :3]
+
+            if len(opaque_pixels_b) == 0:  # empty/blank sprite edge case
+                palette_sizes.append(0)
+                rgbs.append(np.zeros((0, 3), dtype=np.uint8))
+                counts.append(np.zeros((0,), dtype=np.int32))
+                boundaries.append(np.zeros((0,), dtype=np.float32))
+                continue
+
+            # unique colors in sprite b
+            rgbs_b, ids_b, counts_b = np.unique(
+                opaque_pixels_b,
+                axis=0,
+                return_inverse=True,
+                return_counts=True,
+            )
+            n_colors = len(counts_b)
+            if n_colors > self.max_palette_size:
+                raise ValueError(f"""
+                    Sprite #{b} has {n_colors} colors, which exceeds the max_palette_size.
+                    Remove it from the corpus or increase max_palette_size!""")
+            self.id_arrs[b][opaque_mask_b] = ids_b
+
+            # Boundaries
+            boundaries_b = np.zeros(n_colors, dtype=np.float32)
+            id_arr_b = self.id_arrs[b]
+
+            # shift id_arrs[b] to find adjacent pixel color pairs (u, v)
+            for di, dj, weight in weighted_adjacencies[:4]:  # half of the directions
+                # slice shifted arrays for neighbor checking
+                #u_slice = id_arr_b[:self.max_is[b]-di if di else None, :self.max_js[b]-dj if dj else None]
+                #v_slice = id_arr_b[di:, dj:]
+                u_slice, v_slice = self.slice_in_direction(id_arr_b, di, dj)
+
+                # must be opaque and heterogeneous (u != -1, v != -1, u != v)
+                valid = (u_slice != -1) & (v_slice != -1) & (u_slice != v_slice)
+                u_nodes = u_slice[valid]
+                v_nodes = v_slice[valid]
+
+                # accumulate boundary counts into local palette indices
+                np.add.at(boundaries_b, u_nodes, weight)
+                np.add.at(boundaries_b, v_nodes, weight)
+
+            palette_sizes.append(n_colors)
+            rgbs.append(rgbs_b)
+            counts.append(counts_b)
+            boundaries.append(boundaries_b)
+
+        palette_sizes = np.array(palette_sizes, dtype=np.int32)
+        rgbs_padded = np.zeros((self.corpus_size, self.max_palette_size, 3), dtype=np.uint8)
+        counts_padded = np.zeros((self.corpus_size, self.max_palette_size), dtype=np.int32)
+        boundaries_padded = np.zeros((self.corpus_size, self.max_palette_size), dtype=np.float32)
+        for b in range(self.corpus_size):
+            n = palette_sizes[b]
+            if n > 0:
+                rgbs_padded[b, :n] = rgbs[b]
+                counts_padded[b, :n] = counts[b]
+                boundaries_padded[b, :n] = boundaries[b]
+
+        self.palettes = self.PaletteCorpus(
+            palette_sizes=palette_sizes,
+            rgbs=rgbs_padded,
+            counts=counts_padded,
+            boundaries=boundaries_padded
+        )
+
+    def get_pixel(self, corpus_idx: int, i: int, j: int):
+        """
+        Return an id if there is an opaque pixel
+        at the location, or -1 otherwise.
+        """
+        if i<0 or j<0 or i >= self.max_is[corpus_idx] or j >= self.max_js[corpus_idx]:
+            return -1  # out of bounds
+
+        pixel_id = self.id_arrs[corpus_idx, i, j]
+        return pixel_id  # srgb or -1 if not opaque
+
+    def display(self, corpus_idx: int, l_only=False):
+        """Display an image array in color or grayscale (L channel)."""
+        if l_only:
+            id_arr = self.id_arrs[corpus_idx]
+            valid_mask = id_arr != -1
+
+            labgen_arr = np.zeros((*id_arr.shape, 3), dtype=np.float32)
+            labgen_arr[valid_mask] = self.palettes.labgens[corpus_idx][id_arr[valid_mask]]
+            #labgen_arr = self.palettes.labgens[corpus_idx][id_arr].copy()
+            labgen_arr[:, :, 1:] = 0
+            arr = hl.gen.to_srgb(labgen_arr)
+        else:
+            arr = self.srgb_arrs[corpus_idx]
+
+        vis.print_image(arr)
+
+    def display_by_name(self, name: str, l_only=False):
+        """Display an image array in color or grayscale (L channel)."""
+        condition = self.names == name
+        idx = np.argmax(condition) if np.any(condition) else -1
+
+        if idx == -1:
+            print(f"{str} not found")
+            return
+        self.display(idx, l_only)
+
+    def slice_in_direction(self, id_arr, di, dj):
+        """Return u_slice and v_slice which together represent adjacencies from pixel u to pixel v."""
+        u_slice, v_slice = id_arr, id_arr
+        if di == 1:
+            u_slice = u_slice[:-1, :]
+            v_slice = v_slice[1:, :]
+        elif di == -1:
+            u_slice = u_slice[1:, :]
+            v_slice = v_slice[:-1, :]
+        if dj == 1:
+            u_slice = u_slice[:, :-1]
+            v_slice = v_slice[:, 1:]
+        elif dj == -1:
+            u_slice = u_slice[:, 1:]
+            v_slice = v_slice[:, :-1]
+
+        return u_slice, v_slice
+
+
+class UnusedSprite:
     """Freezes a pixel art .png and extracts information, including palette."""
     @dataclass(frozen=True, slots=True)
     class Palette:
         """Palette without image information. Each color has an id used for access."""
-        __slots__ = ('__dict__',)
+        #__slots__ = ('__dict__',)
 
         rgb: np.ndarray  # (N, 3), uint8 [0-255]
         counts: np.ndarray  # (N,), # of pixels per color

@@ -1,5 +1,7 @@
+"""Visualization utils."""
 import numpy as np
 import matplotlib.pyplot as plt
+
 
 def print_image(img):
     """
