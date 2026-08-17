@@ -1,0 +1,21 @@
+from helmlab import Helmlab
+hl = Helmlab()
+
+from sprite_style_diagnostics.visualization_utils import print_image
+
+metric = [ 84 / 255.0,  57 / 255.0, 138 / 255.0]
+print(hl.metric.from_srgb(metric))
+l, a, b = hl.metric.from_srgb(metric)
+print(l, a, b)
+print_image([[[ 84,  57, 138]]])
+print_image([[[111,  79, 171]]])
+
+print(1 - (hl.metric.distance(
+    hl.metric.from_srgb([ 84 / 255.0,  57 / 255.0, 138 / 255.0]),
+    hl.metric.from_srgb([ 111 / 255.0,  79 / 255.0, 171 / 255.0])
+) / 0.15))
+
+print(1 - (hl.metric.space.distance_from_lab(
+    hl.metric.from_srgb([ 84 / 255.0,  57 / 255.0, 138 / 255.0]),
+    hl.metric.from_srgb([ 111 / 255.0,  79 / 255.0, 171 / 255.0])
+) / 0.15))

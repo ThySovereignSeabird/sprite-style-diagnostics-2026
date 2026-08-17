@@ -1,25 +1,43 @@
 """Sprite."""
 from dataclasses import dataclass
 from functools import cached_property
-import sprite_style_diagnostics.visualization_utils as vis
-from sprite_style_diagnostics.constants import weighted_adjacencies
 
 import numpy as np
 from PIL import Image
 from helmlab import Helmlab
 hl = Helmlab()
 
+from sprite_style_diagnostics.constants import weighted_adjacencies
+from sprite_style_diagnostics.spatial_utils import slice_in_direction
+import sprite_style_diagnostics.visualization_utils as vis
+
+
 class SpriteCorpus:
-    """Holds all sprite data in contiguous memory for high-speed vectorization."""
-    @dataclass(frozen=True, slots=True)
+    """
+    Holds all sprite data in contiguous memory for high-speed vectorization.
+    
+    - srgb_arrs: Image arrays of sprites.
+    - names: Names of sprites (e.g., "apple.png").
+    - group_ids: Numerical group ids of sprites.
+    - corpus_size: # of sprites in corpus.
+    - max_is, max_js: Heights and widths of sprites.
+    - max_palette_size: Enforced maximum palette size, to facilitate
+        vectorization and catch images with oversized palettes.
+    - opaque_masks: Boolean arrays denoting the presence of 
+        non-transparent pixels in the corresponding sprite.
+    - id_arrs: Integer arrays denoting the pixel's palette id,
+        or -1 if transparent in the corresponding sprite.
+    - palettes: Value holding the singular PaletteCorpus.
+    """
+    @dataclass(frozen=True)
     class PaletteCorpus:
         """
         Holds the palettes of sprites in batch form.
         In a palette, each color is assigned an id.
         """
-        palette_sizes: np.ndarray  # (B,). need to keep track of # of colors per palette
+        sizes: np.ndarray  # (B,). need to keep track of # of colors per palette
         rgbs: np.ndarray  # (B, N, 3), uint8 [0-255]
-        counts: np.ndarray  # (B, N,), # of pixels per color
+        counts: np.ndarray  # (B, N,), uint32 # of pixels per color
         boundaries: np.ndarray  # (B, N,), uint8; # of heterogenous adjacencies per color
 
         @cached_property
@@ -53,7 +71,8 @@ class SpriteCorpus:
             coverages.flags.writeable = False
             return coverages
 
-    def __init__(self, imgs: list[Image.Image], names=None, group_idxs=None, max_palette_size: int=64):
+
+    def __init__(self, imgs: list[Image.Image], names=None, group_idxs=None, max_palette_size: int=32):
         if max_palette_size < 1:
             raise ValueError(f"max_palette_size of {max_palette_size} must be positive.")
         if not imgs:
@@ -70,12 +89,11 @@ class SpriteCorpus:
 
         # initialize image arrays. Names and groups are optional
         self.srgb_arrs = np.asarray(imgs)  # (B, H, W, C)
-
         self.names = (  # (B,)
             np.array([str(i) for i in range(self.corpus_size)])
             if group_idxs is None else names
         )
-        self.group_idxs = (  # (B,)
+        self.group_ids = (  # (B,)
             np.zeros(self.corpus_size, dtype=np.int32)
             if group_idxs is None else group_idxs
         )
@@ -84,9 +102,9 @@ class SpriteCorpus:
         self.opaque_masks = self.srgb_arrs[:, :, :, 3] != 0  # (B, W, H)
         self._compute_palettes()
 
+
     def _compute_palettes(self):
         self.id_arrs = np.full_like(self.opaque_masks, -1, dtype=np.int32)
-
         palette_sizes = []
         rgbs = []
         counts = []
@@ -96,20 +114,38 @@ class SpriteCorpus:
             opaque_mask_b = self.opaque_masks[b]
             opaque_pixels_b = self.srgb_arrs[b][opaque_mask_b][:, :3]
 
-            if len(opaque_pixels_b) == 0:  # empty/blank sprite edge case
+            if len(opaque_pixels_b) == 0:  # empty sprite edge case
                 palette_sizes.append(0)
                 rgbs.append(np.zeros((0, 3), dtype=np.uint8))
-                counts.append(np.zeros((0,), dtype=np.int32))
+                counts.append(np.zeros((0,), dtype=np.uint32))
                 boundaries.append(np.zeros((0,), dtype=np.float32))
                 continue
 
             # unique colors in sprite b
-            rgbs_b, ids_b, counts_b = np.unique(
-                opaque_pixels_b,
-                axis=0,
-                return_inverse=True,
-                return_counts=True,
+            #rgbs_b, ids_b, counts_b = np.unique(
+            #    opaque_pixels_b,
+            #    axis=0,
+            #    return_inverse=True,
+            #    return_counts=True,
+            #)
+
+            # pack (N, 3) RGB into 1D uint32 array
+            rgb_packed = (opaque_pixels_b[:, 0].astype(np.uint32) << 16) | \
+                        (opaque_pixels_b[:, 1].astype(np.uint32) << 8) | \
+                        opaque_pixels_b[:, 2].astype(np.uint32)
+
+            # 1D np.unique is orders of magnitude faster than 2D axis=0 unique
+            packed_unique, ids_b, counts_b = np.unique(
+                rgb_packed, return_inverse=True, return_counts=True
             )
+
+            # unpack back to (N, 3) uint8
+            rgbs_b = np.column_stack([
+                (packed_unique >> 16) & 0xFF,
+                (packed_unique >> 8) & 0xFF,
+                packed_unique & 0xFF
+            ]).astype(np.uint8)
+
             n_colors = len(counts_b)
             if n_colors > self.max_palette_size:
                 raise ValueError(f"""
@@ -122,14 +158,15 @@ class SpriteCorpus:
             id_arr_b = self.id_arrs[b]
 
             # shift id_arrs[b] to find adjacent pixel color pairs (u, v)
-            for di, dj, weight in weighted_adjacencies[:4]:  # half of the directions
-                # slice shifted arrays for neighbor checking
-                #u_slice = id_arr_b[:self.max_is[b]-di if di else None, :self.max_js[b]-dj if dj else None]
-                #v_slice = id_arr_b[di:, dj:]
-                u_slice, v_slice = self.slice_in_direction(id_arr_b, di, dj)
+            # half of the directions
+            for di, dj, weight in weighted_adjacencies[:4]:
+                u_slice, v_slice = slice_in_direction(id_arr_b, di, dj)
 
-                # must be opaque and heterogeneous (u != -1, v != -1, u != v)
+                # must be opaque and heterogeneous
                 valid = (u_slice != -1) & (v_slice != -1) & (u_slice != v_slice)
+                if not np.any(valid):
+                    continue
+
                 u_nodes = u_slice[valid]
                 v_nodes = v_slice[valid]
 
@@ -154,11 +191,12 @@ class SpriteCorpus:
                 boundaries_padded[b, :n] = boundaries[b]
 
         self.palettes = self.PaletteCorpus(
-            palette_sizes=palette_sizes,
+            sizes=palette_sizes,
             rgbs=rgbs_padded,
             counts=counts_padded,
             boundaries=boundaries_padded
         )
+
 
     def get_pixel(self, corpus_idx: int, i: int, j: int):
         """
@@ -171,21 +209,22 @@ class SpriteCorpus:
         pixel_id = self.id_arrs[corpus_idx, i, j]
         return pixel_id  # srgb or -1 if not opaque
 
+
     def display(self, corpus_idx: int, l_only=False):
         """Display an image array in color or grayscale (L channel)."""
         if l_only:
             id_arr = self.id_arrs[corpus_idx]
             valid_mask = id_arr != -1
 
-            labgen_arr = np.zeros((*id_arr.shape, 3), dtype=np.float32)
+            labgen_arr = np.full((*id_arr.shape, 3), [1, 0, 0], dtype=np.float32)
             labgen_arr[valid_mask] = self.palettes.labgens[corpus_idx][id_arr[valid_mask]]
-            #labgen_arr = self.palettes.labgens[corpus_idx][id_arr].copy()
             labgen_arr[:, :, 1:] = 0
             arr = hl.gen.to_srgb(labgen_arr)
         else:
             arr = self.srgb_arrs[corpus_idx]
 
         vis.print_image(arr)
+
 
     def display_by_name(self, name: str, l_only=False):
         """Display an image array in color or grayscale (L channel)."""
@@ -197,27 +236,9 @@ class SpriteCorpus:
             return
         self.display(idx, l_only)
 
-    def slice_in_direction(self, id_arr, di, dj):
-        """Return u_slice and v_slice which together represent adjacencies from pixel u to pixel v."""
-        u_slice, v_slice = id_arr, id_arr
-        if di == 1:
-            u_slice = u_slice[:-1, :]
-            v_slice = v_slice[1:, :]
-        elif di == -1:
-            u_slice = u_slice[1:, :]
-            v_slice = v_slice[:-1, :]
-        if dj == 1:
-            u_slice = u_slice[:, :-1]
-            v_slice = v_slice[:, 1:]
-        elif dj == -1:
-            u_slice = u_slice[:, 1:]
-            v_slice = v_slice[:, :-1]
-
-        return u_slice, v_slice
-
 
 class UnusedSprite:
-    """Freezes a pixel art .png and extracts information, including palette."""
+    """Do not use. Freezes a pixel art .png and extracts information, including palette."""
     @dataclass(frozen=True, slots=True)
     class Palette:
         """Palette without image information. Each color has an id used for access."""
