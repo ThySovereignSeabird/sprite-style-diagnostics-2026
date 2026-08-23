@@ -2,14 +2,18 @@
 from dataclasses import dataclass
 from functools import cached_property
 
+
+from sprite_style_diagnostics.spatial_utils import (
+    WEIGHTED_ADJACENCIES, EIGHT_CONNECTIVITY, slice_in_direction
+)
+import sprite_style_diagnostics.visualization_utils as vis
+
+
 import numpy as np
+from scipy import ndimage
 from PIL import Image
 from helmlab import Helmlab
 hl = Helmlab()
-
-from sprite_style_diagnostics.constants import weighted_adjacencies
-from sprite_style_diagnostics.spatial_utils import slice_in_direction
-import sprite_style_diagnostics.visualization_utils as vis
 
 
 class SpriteCorpus:
@@ -25,9 +29,12 @@ class SpriteCorpus:
         vectorization and catch images with oversized palettes.
     - opaque_masks: Boolean arrays denoting the presence of 
         non-transparent pixels in the corresponding sprite.
-    - id_arrs: Integer arrays denoting the pixel's palette id,
+    - palette_id_arrs: Integer arrays denoting the pixel's palette id,
         or -1 if transparent in the corresponding sprite.
     - palettes: Value holding the singular PaletteCorpus.
+    - bloc_id_arrs: Integer arrays denoting the pixel's bloc id,
+        or -1 if transparent in the corresponding sprite.
+    - blocs: Value holding the singular BlocCorpus.
     """
     @dataclass(frozen=True)
     class PaletteCorpus:
@@ -36,9 +43,9 @@ class SpriteCorpus:
         In a palette, each color is assigned an id.
         """
         sizes: np.ndarray  # (B,). need to keep track of # of colors per palette
-        rgbs: np.ndarray  # (B, N, 3), uint8 [0-255]
-        counts: np.ndarray  # (B, N,), uint32 # of pixels per color
-        boundaries: np.ndarray  # (B, N,), uint8; # of heterogenous adjacencies per color
+        rgbs: np.ndarray  # (B, sizes, 3), uint8 [0-255]
+        counts: np.ndarray  # (B, sizes,), uint32 # of pixels per color
+        boundaries: np.ndarray  # (B, sizes,), uint8; # of heterogenous adjacencies per color
 
         @cached_property
         def labgens(self) -> np.ndarray:
@@ -71,8 +78,44 @@ class SpriteCorpus:
             coverages.flags.writeable = False
             return coverages
 
+        @cached_property
+        def distance_matrix(self) -> np.ndarray:
+            """Each color's proportion of pixels [0-1]."""
+            B, N = self.counts.shape
 
-    def __init__(self, imgs: list[Image.Image], names=None, group_idxs=None, max_palette_size: int=32):
+            distances = np.zeros((B, N, N), dtype=np.float32)
+
+            valid_nodes = np.arange(N)[None, :] < self.sizes[:, None]  # (B, N_max)
+            valid_pairs = valid_nodes[:, :, None] & valid_nodes[:, None, :]  # (B, N_max, N_max)
+
+            labs = self.labmetrics  # (B, N_max,)
+            lab1 = np.broadcast_to(labs[:, :, None, :], (B, N, N, 3))[valid_pairs]
+            lab2 = np.broadcast_to(labs[:, None, :, :], (B, N, N, 3))[valid_pairs]
+            valid_dists = hl.metric.distance(lab1, lab2)  # (m,)
+            distances[valid_pairs] = valid_dists
+
+            # trivialize self-similarity (along diagonals)
+            idx = np.arange(N)
+            distances[:, idx, idx] = 0.0
+
+            return distances
+
+
+    @dataclass(frozen=True)
+    class BlocCorpus:
+        """
+        Holds the color-component (bloc) representation of sprites in batch form.
+        Blocs are nodes with edgewise connection to laterally
+        """
+        counts: np.ndarray  # (B,). need to keep track of # of blocs per sprite
+        areas: np.ndarray  # (B,). # of pixels taken up per bloc
+        palette_ids: np.ndarray  # (B, counts,). index bloc id to get palette id of bloc
+
+        def thing(self):
+            ...
+
+
+    def __init__(self, imgs: list[Image.Image], names=None, group_ids=None, max_palette_size: int=32):
         if max_palette_size < 1:
             raise ValueError(f"max_palette_size of {max_palette_size} must be positive.")
         if not imgs:
@@ -89,22 +132,23 @@ class SpriteCorpus:
 
         # initialize image arrays. Names and groups are optional
         self.srgb_arrs = np.asarray(imgs)  # (B, H, W, C)
-        self.names = (  # (B,)
-            np.array([str(i) for i in range(self.corpus_size)])
-            if group_idxs is None else names
+        self.names = np.asarray(  # (B,)
+            [str(i) for i in range(self.corpus_size)]
+            if group_ids is None else names
         )
-        self.group_ids = (  # (B,)
+        self.group_ids = np.asarray(  # (B,)
             np.zeros(self.corpus_size, dtype=np.int32)
-            if group_idxs is None else group_idxs
+            if group_ids is None else group_ids
         )
         self.max_palette_size = max_palette_size
+        self.opaque_masks = self.srgb_arrs[:, :, :, 3] > 0  # (B, W, H)
 
-        self.opaque_masks = self.srgb_arrs[:, :, :, 3] != 0  # (B, W, H)
         self._compute_palettes()
+        self._compute_blocs()
 
 
     def _compute_palettes(self):
-        self.id_arrs = np.full_like(self.opaque_masks, -1, dtype=np.int32)
+        self.palette_id_arrs = np.full_like(self.opaque_masks, -1, dtype=np.int32)
         palette_sizes = []
         rgbs = []
         counts = []
@@ -151,15 +195,15 @@ class SpriteCorpus:
                 raise ValueError(f"""
                     Sprite #{b} has {n_colors} colors, which exceeds the max_palette_size.
                     Remove it from the corpus or increase max_palette_size!""")
-            self.id_arrs[b][opaque_mask_b] = ids_b
+            self.palette_id_arrs[b][opaque_mask_b] = ids_b
 
             # Boundaries
             boundaries_b = np.zeros(n_colors, dtype=np.float32)
-            id_arr_b = self.id_arrs[b]
+            id_arr_b = self.palette_id_arrs[b]
 
             # shift id_arrs[b] to find adjacent pixel color pairs (u, v)
             # half of the directions
-            for di, dj, weight in weighted_adjacencies[:4]:
+            for di, dj, weight in WEIGHTED_ADJACENCIES[:4]:
                 u_slice, v_slice = slice_in_direction(id_arr_b, di, dj)
 
                 # must be opaque and heterogeneous
@@ -179,6 +223,9 @@ class SpriteCorpus:
             counts.append(counts_b)
             boundaries.append(boundaries_b)
 
+        # Nothing stops the max palette size from being dynamically determined,
+        # but it's useful to prevent high-number palettes from entering the system
+        # max_palette_size = max(np.max(counts), 1)
         palette_sizes = np.array(palette_sizes, dtype=np.int32)
         rgbs_padded = np.zeros((self.corpus_size, self.max_palette_size, 3), dtype=np.uint8)
         counts_padded = np.zeros((self.corpus_size, self.max_palette_size), dtype=np.int32)
@@ -197,6 +244,85 @@ class SpriteCorpus:
             boundaries=boundaries_padded
         )
 
+    def _compute_blocs(self, structure=EIGHT_CONNECTIVITY):
+        self.bloc_id_arrs = np.full_like(self.palette_id_arrs, -1, dtype=np.int32)
+        bloc_counts = []
+        areas = []
+        palette_ids = []
+        #batch_rgbs = []
+
+        for b in range(self.corpus_size):
+            # palette of this batch
+            palette_id_arr_b = self.palette_id_arrs[b]
+
+            color_count = self.palettes.sizes[b]
+            if color_count == 0:
+                bloc_counts.append(0)
+                areas.append(np.array([], dtype=np.int32))
+                palette_ids.append(np.array([], dtype=np.int32))
+                #batch_rgbs.append(np.zeros((0, 3), dtype=np.uint8))
+                continue
+
+            b_areas = []
+            b_palette_ids = []
+            # b_rgbs = []
+            bloc_id_counter = 0
+
+            for c_id in range(color_count):
+                color_mask = palette_id_arr_b == c_id  # mask for the color
+                labeled_mask, c_bloc_count = ndimage.label(color_mask, structure=structure)
+                if c_bloc_count == 0:
+                    continue
+
+                # fill out bloc id array with all blocs of this color
+                valid_pixels = labeled_mask > 0
+                self.bloc_id_arrs[b][valid_pixels] = labeled_mask[valid_pixels] - 1 + bloc_id_counter
+
+                # compute pixel counts (area) for each bloc of this color
+                c_bloc_areas = ndimage.sum_labels(
+                    valid_pixels, labeled_mask, index=np.arange(1, c_bloc_count + 1)
+                ).astype(np.int32)
+
+                b_areas.append(c_bloc_areas)
+                b_palette_ids.append(np.full(c_bloc_count, c_id, dtype=np.int32))
+                #b_rgbs.append(np.tile(self.palettes.rgbs[b, c_id], (num_features, 1)))
+
+                bloc_id_counter += c_bloc_count
+
+            bloc_counts.append(bloc_id_counter)
+            areas.append(
+                np.concatenate(b_areas)
+                if b_areas else np.array([], dtype=np.int32)
+            )
+            palette_ids.append(
+                np.concatenate(b_palette_ids)
+                if b_palette_ids else np.array([], dtype=np.int32)
+            )
+            #batch_rgbs.append(
+            #    np.vstack(b_rgbs)
+            #    if b_rgbs else np.zeros((0, 3), dtype=np.uint8)
+            #)
+
+        # pad data to dense fixed-shape 2D/3D NumPy arrays (B, MAX_BLOCS)
+        max_blocs = max(np.max(bloc_counts), 1)
+        areas_padded = np.zeros((self.corpus_size, max_blocs), dtype=np.int32)
+        palette_ids_padded = np.full((self.corpus_size, max_blocs), -1, dtype=np.int32)
+        #rgbs_padded = np.zeros((B, max_blocs, 3), dtype=np.uint8)
+
+        for b in range(self.corpus_size):
+            n = bloc_counts[b]
+            if n > 0:
+                areas_padded[b, :n] = areas[b]
+                palette_ids_padded[b, :n] = palette_ids[b]
+                #rgbs_padded[b, :n] = batch_rgbs[b]
+
+        self.blocs = self.BlocCorpus(
+            counts=bloc_counts,
+            areas=areas_padded,
+            palette_ids=palette_ids_padded,
+            #rgbs=rgbs_padded
+        )
+
 
     def get_pixel(self, corpus_idx: int, i: int, j: int):
         """
@@ -206,14 +332,14 @@ class SpriteCorpus:
         if i<0 or j<0 or i >= self.max_is[corpus_idx] or j >= self.max_js[corpus_idx]:
             return -1  # out of bounds
 
-        pixel_id = self.id_arrs[corpus_idx, i, j]
+        pixel_id = self.palette_id_arrs[corpus_idx, i, j]
         return pixel_id  # srgb or -1 if not opaque
 
 
     def display(self, corpus_idx: int, l_only=False):
         """Display an image array in color or grayscale (L channel)."""
         if l_only:
-            id_arr = self.id_arrs[corpus_idx]
+            id_arr = self.palette_id_arrs[corpus_idx]
             valid_mask = id_arr != -1
 
             labgen_arr = np.full((*id_arr.shape, 3), [1, 0, 0], dtype=np.float32)
@@ -232,8 +358,9 @@ class SpriteCorpus:
         idx = np.argmax(condition) if np.any(condition) else -1
 
         if idx == -1:
-            print(f"{str} not found")
+            print(f"{name} not found")
             return
+        print(f"idx: {idx}")
         self.display(idx, l_only)
 
 
@@ -302,7 +429,7 @@ class UnusedSprite:
         boundaries = np.zeros(len(counts))
         for i, j in self.opaque_coords:
             u = self.get_pixel(i, j)
-            for di, dj, weight in weighted_adjacencies[0:4]:
+            for di, dj, weight in WEIGHTED_ADJACENCIES[0:4]:
                 v = self.get_pixel(i+di, j+dj)
                 if v == -1 or u == v:
                     continue

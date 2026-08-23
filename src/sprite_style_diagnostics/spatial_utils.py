@@ -1,6 +1,21 @@
 """Spatial utils."""
 import numpy as np
 
+
+W_LATERAL = 1
+W_DIAGONAL = 0.707
+WEIGHTED_ADJACENCIES = [
+    (-1,-1,W_DIAGONAL),(-1,0,W_LATERAL),(-1,1,W_DIAGONAL),(0,1,W_LATERAL),
+    (1,1,W_DIAGONAL),(1,0,W_LATERAL),(1,-1,W_DIAGONAL),(0,-1,W_LATERAL)
+]
+LATERAL_ADJACENCIES = WEIGHTED_ADJACENCIES[::2]
+FOUR_CONNECTIVITY = np.array(
+    [[0, 1, 0],
+    [1, 1, 1],
+    [0, 1, 0]], dtype=bool)
+EIGHT_CONNECTIVITY = np.full((3, 3), 1, dtype=bool)
+
+
 def slice_in_direction(id_arr: np.ndarray, di: int, dj: int):
     """Return u_slice & v_slice which together represent adjacencies from pixel u to pixel v."""
     u_slice, v_slice = id_arr, id_arr
@@ -18,6 +33,7 @@ def slice_in_direction(id_arr: np.ndarray, di: int, dj: int):
         v_slice = v_slice[:, :-1]
 
     return u_slice, v_slice
+
 
 def batch_slice_in_direction(id_arr: np.ndarray, di: int, dj: int):
     """BATCH: Return u_slice & v_slice which together represent adjacencies from pixel u to pixel v."""
@@ -37,6 +53,7 @@ def batch_slice_in_direction(id_arr: np.ndarray, di: int, dj: int):
 
     return u_slice, v_slice
 
+
 def assign_shifted_bool(target: np.ndarray, mask: np.ndarray, di: int, dj: int, is_u: bool):
     """Assign boolean mask results back into 3D grid target (B, H, W)."""
     if di == 1:
@@ -53,12 +70,12 @@ def assign_shifted_bool(target: np.ndarray, mask: np.ndarray, di: int, dj: int, 
         c_u, c_v = slice(1, None), slice(None, -1)
     else:
         c_u, c_v = slice(None), slice(None)
-    return
 
     if is_u:
         target[:, r_u, c_u] |= mask
     else:
         target[:, r_v, c_v] |= mask
+    return
 
     if is_u:
         r_u = slice(None, -1) if di == 1 else (slice(1, None) if di == -1 else slice(None))

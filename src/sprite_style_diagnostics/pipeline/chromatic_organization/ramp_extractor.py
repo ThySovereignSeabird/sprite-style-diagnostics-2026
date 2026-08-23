@@ -1,15 +1,16 @@
 # from __future__ import annotations
 from dataclasses import dataclass
 
+from sprite_style_diagnostics.pipeline.sprite import SpriteCorpus
+from sprite_style_diagnostics.spatial_utils import (
+    WEIGHTED_ADJACENCIES, LATERAL_ADJACENCIES, batch_slice_in_direction, assign_shifted_bool
+)
+from sprite_style_diagnostics.visualization_utils import print_conngraph
+
 import numpy as np
 from sklearn.cluster import AgglomerativeClustering
 from helmlab import Helmlab
 hl = Helmlab()
-
-from sprite_style_diagnostics.pipeline.sprite import SpriteCorpus
-from sprite_style_diagnostics.constants import weighted_adjacencies, lateral_adjacencies
-from sprite_style_diagnostics.spatial_utils import batch_slice_in_direction, assign_shifted_bool
-from sprite_style_diagnostics.visualization_utils import print_conngraph
 
 
 class RampExtractor:
@@ -117,7 +118,7 @@ class RampExtractor:
     def _extract_adjacencies(self, sprites: SpriteCorpus, exponent=1):
         B = sprites.corpus_size
         N = sprites.max_palette_size
-        id_arrs = sprites.id_arrs  # Shape: (B, H, W)
+        id_arrs = sprites.palette_id_arrs  # Shape: (B, H, W)
         _, H, W = id_arrs.shape
 
         adjacency_matrix = np.zeros((B, N, N), dtype=np.float32)
@@ -126,7 +127,7 @@ class RampExtractor:
 
         b_list, u_list, v_list, w_list = [], [], [], []
         u_i_list, u_j_list = [], []
-        for di, dj, weight in weighted_adjacencies:
+        for di, dj, weight in WEIGHTED_ADJACENCIES:
             u_pixels, v_pixels = batch_slice_in_direction(id_arrs, di, dj)
 
             valid = (u_pixels != -1) & (v_pixels != -1) & (u_pixels != v_pixels)
@@ -216,7 +217,7 @@ class RampExtractor:
     def _extract_contours(self, sprites: SpriteCorpus):
         B = sprites.corpus_size
         N = sprites.max_palette_size
-        id_arrs = sprites.id_arrs  # Shape: (B, H, W)
+        id_arrs = sprites.palette_id_arrs  # Shape: (B, H, W)
 
         contour_matrix = np.zeros((B, N, N), dtype=np.float32)
         if not self.config.contour_continuity:
@@ -224,7 +225,7 @@ class RampExtractor:
 
         outlines_arrs = np.zeros_like(id_arrs, dtype=bool)
         if self.config.contour_continuity:
-            for di, dj, _ in lateral_adjacencies[:2]:  # two directions only
+            for di, dj, _ in LATERAL_ADJACENCIES[:2]:  # two directions only
                 u_id, v_id = batch_slice_in_direction(id_arrs, di, dj)
 
                 # Outline = opaque pixel with transparent neighbor
@@ -236,7 +237,7 @@ class RampExtractor:
                 assign_shifted_bool(outlines_arrs, t_mask_v, di, dj, is_u=False)
 
         #batch_idx = np.arange(B)[:, None, None]  # Broadcast helper for batch indexing
-        for di, dj, _ in weighted_adjacencies:
+        for di, dj, _ in WEIGHTED_ADJACENCIES:
             u_ids, v_ids = batch_slice_in_direction(id_arrs, di, dj)
             u_outlines, v_outlines = batch_slice_in_direction(outlines_arrs, di, dj)
 
