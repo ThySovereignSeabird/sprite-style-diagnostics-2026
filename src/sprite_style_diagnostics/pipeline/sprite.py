@@ -4,7 +4,7 @@ from functools import cached_property
 
 
 from sprite_style_diagnostics.spatial_utils import (
-    WEIGHTED_ADJACENCIES, EIGHT_CONNECTIVITY, slice_in_direction
+    WEIGHTED_ADJACENCIES, FOUR_CONNECTIVITY, EIGHT_CONNECTIVITY, slice_in_direction
 )
 import sprite_style_diagnostics.visualization_utils as vis
 
@@ -80,7 +80,7 @@ class SpriteCorpus:
 
         @cached_property
         def distance_matrix(self) -> np.ndarray:
-            """Each color's proportion of pixels [0-1]."""
+            """Distance matrix between palette colors."""
             B, N = self.counts.shape
 
             distances = np.zeros((B, N, N), dtype=np.float32)
@@ -105,14 +105,253 @@ class SpriteCorpus:
     class BlocCorpus:
         """
         Holds the color-component (bloc) representation of sprites in batch form.
-        Blocs are nodes with edgewise connection to laterally
+        Blocs are nodes with edgewise connection to other blocs in lateral or diagonal contact.
         """
+        palettes: SpriteCorpus.PaletteCorpus  # reference
+        id_arrs: np.ndarray  # (B, H, W). index coords to get bloc id
         counts: np.ndarray  # (B,). need to keep track of # of blocs per sprite
-        areas: np.ndarray  # (B,). # of pixels taken up per bloc
+        areas: np.ndarray  # (B, counts). # of pixels taken up per bloc
         palette_ids: np.ndarray  # (B, counts,). index bloc id to get palette id of bloc
 
-        def thing(self):
+        @cached_property
+        def perimeters(self) -> np.ndarray:
+            """The lateral perimeter of blocs."""
+            return self.horizontal_perimeters + self.vertical_perimeters
+
+        @cached_property
+        def pa_ratio(self) -> np.ndarray:
+            """The perimeter : area ratio per bloc, representing relative edge exposure."""
+            return self.perimeters / self.areas
+
+        @cached_property
+        def horizontal_perimeters(self) -> np.ndarray:
+            """The horizontal perimeter of blocs."""
+            B, max_blocs = self.areas.shape
+            h_perim = np.zeros((B, max_blocs), dtype=np.int32)
+
+            u_slice, v_slice = slice_in_direction(self.id_arrs, 1, 0) # (B, H-1, W)
+            diff = u_slice != v_slice
+
+            for b in range(B):
+                u_b = u_slice[b]
+                v_b = v_slice[b]
+                diff_b = diff[b]
+
+                valid_u = diff_b & (u_b != -1)
+                valid_v = diff_b & (v_b != -1)
+
+                np.add.at(h_perim[b], u_b[valid_u], 1)
+                np.add.at(h_perim[b], v_b[valid_v], 1)
+
+                # canvas boundaries (left and right outer edges)
+                left_col = self.id_arrs[b, :, 0]
+                right_col = self.id_arrs[b, :, -1]
+                np.add.at(h_perim[b], left_col[left_col != -1], 1)
+                np.add.at(h_perim[b], right_col[right_col != -1], 1)
+
+            return h_perim
+
+        @cached_property
+        def vertical_perimeters(self) -> np.ndarray:
+            """The vertical perimeter of blocs."""
+            B, max_blocs = self.areas.shape
+            v_perim = np.zeros((B, max_blocs), dtype=np.int32)
+
+            u_slice, v_slice = slice_in_direction(self.id_arrs, 1, 0) # (B, H-1, W)
+            diff = u_slice != v_slice
+
+            for b in range(B):
+                u_b = u_slice[b]
+                v_b = v_slice[b]
+                diff_b = diff[b]
+
+                valid_u = diff_b & (u_b != -1)
+                valid_v = diff_b & (v_b != -1)
+
+                np.add.at(v_perim[b], u_b[valid_u], 1)
+                np.add.at(v_perim[b], v_b[valid_v], 1)
+
+                # canvas boundaries (top and bottom outer edges)
+                top_row = self.id_arrs[b, 0, :]
+                bot_row = self.id_arrs[b, -1, :]
+                np.add.at(v_perim[b], top_row[top_row != -1], 1)
+                np.add.at(v_perim[b], bot_row[bot_row != -1], 1)
+
+            return v_perim
+
+        @cached_property
+        def silhouette_contacts(self) -> np.ndarray:
+            """True only if the bloc laterally contacts a transparent pixel."""
+            B, max_blocs = self.areas.shape
+            contacts = np.zeros((B, max_blocs), dtype=bool)
+
+            for b in range(B):
+                id_arr = self.id_arrs[b]
+                transparent_mask = (id_arr == -1)
+
+                # Expand background/transparent mask by 1 pixel laterally (4-connectivity)
+                struct_4 = np.array([[0,1,0],[1,1,1],[0,1,0]], dtype=bool)
+                dilated_bg = ndimage.binary_dilation(transparent_mask, structure=struct_4)
+
+                # Include canvas edges as background contact
+                dilated_bg[0, :] = True
+                dilated_bg[-1, :] = True
+                dilated_bg[:, 0] = True
+                dilated_bg[:, -1] = True
+
+                # Blocs present in the dilated background area touch the silhouette
+                border_bloc_ids = np.unique(id_arr[dilated_bg & (id_arr != -1)])
+                contacts[b, border_bloc_ids] = True
+
+            return contacts
+
+        @cached_property
+        def holes(self) -> np.ndarray:
+            """# of holes per bloc."""
+            B, max_blocs = self.areas.shape
+            hole_counts = np.zeros((B, max_blocs), dtype=np.int32)
+
+            for b in range(B):
+                id_arr = self.id_arrs[b]
+                n_blocs = self.counts[b]
+                if n_blocs == 0:
+                    continue
+
+                # Label outer background vs internal holes across the full sprite
+                bg_mask = id_arr == -1
+                bg_labeled, _ = ndimage.label(bg_mask, structure=FOUR_CONNECTIVITY)
+
+                # The label touching (0,0) is outer background; rest are internal holes
+                outer_label = bg_labeled[0, 0]
+                hole_mask = bg_mask & (bg_labeled != outer_label)
+
+                if not np.any(hole_mask):
+                    continue
+
+                hole_components, num_holes = ndimage.label(hole_mask, structure=FOUR_CONNECTIVITY)
+
+                for h in range(1, num_holes + 1):
+                    single_hole = (hole_components == h)
+                    # Find adjacent bloc surrounding this hole
+                    surrounding = ndimage.binary_dilation(single_hole, structure=FOUR_CONNECTIVITY) & ~single_hole
+                    adj_blocs = np.unique(id_arr[surrounding & (id_arr != -1)])
+
+                    # Attribute hole count to surrounding bloc(s)
+                    hole_counts[b, adj_blocs] += 1
+
+            return hole_counts
+
+        @cached_property
+        def erosion_depths(self) -> np.ndarray:
+            """# of times outermost pixels (4-contiguity) can be peeled away from the bloc."""
+            B, max_blocs = self.areas.shape
+            depths = np.zeros((B, max_blocs), dtype=np.int32)
+
+            for b in range(B):
+                id_arr = self.id_arrs[b]
+                n_blocs = self.counts[b]
+
+                for bloc_id in range(n_blocs):
+                    mask = id_arr == bloc_id
+                    if not np.any(mask):
+                        continue
+
+                    dist = ndimage.distance_transform_cdt(mask, metric='taxicab')
+                    depths[b, bloc_id] = dist.max()
+
+            return depths
+
+        @cached_property
+        def horizontal_run_lengths(self) -> np.ndarray:
+            """Horizontal run-length statistics per bloc."""
             ...
+
+        @cached_property
+        def vertical_run_lengths(self) -> np.ndarray:
+            """Vertical run-length statistics per bloc."""
+            ...
+
+        # Bloc contacts
+
+        @cached_property
+        def contact_matrix(self) -> np.ndarray:
+            """Shared lateral perimeter between blocs."""
+            return self.horizontal_contact_matrix + self.vertical_contact_matrix
+
+        @cached_property
+        def horizontal_contact_matrix(self) -> np.ndarray:
+            """Shared horizontal perimeter between blocs."""
+            B, max_blocs = self.areas.shape
+            adj = np.zeros((B, max_blocs, max_blocs), dtype=np.int32)
+
+            u_slice, v_slice = slice_in_direction(self.id_arrs, 0, 1)
+            valid = (u_slice != -1) & (v_slice != -1) & (u_slice != v_slice)
+
+            for b in range(B):
+                valid_b = valid[b]
+                if not np.any(valid_b):
+                    continue
+                u = u_slice[b][valid_b]
+                v = v_slice[b][valid_b]
+
+                np.add.at(adj[b], (u, v), 1)
+                np.add.at(adj[b], (v, u), 1)
+
+            return adj
+
+        @cached_property
+        def vertical_contact_matrix(self) -> np.ndarray:
+            """Shared vertical perimeter between blocs."""
+            B, max_blocs = self.areas.shape
+            adj = np.zeros((B, max_blocs, max_blocs), dtype=np.int32)
+
+            u_slice, v_slice = slice_in_direction(self.id_arrs, 1, 0)
+            valid = (u_slice != -1) & (v_slice != -1) & (u_slice != v_slice)
+
+            for b in range(B):
+                valid_b = valid[b]
+                if not np.any(valid_b):
+                    continue
+                u = u_slice[b][valid_b]
+                v = v_slice[b][valid_b]
+
+                np.add.at(adj[b], (u, v), 1)
+                np.add.at(adj[b], (v, u), 1)
+
+            return adj
+
+        @cached_property
+        def mutual_silhouette_contact_matrix(self) -> np.ndarray:
+            """True only if both blocs laterally contact transparent pixels."""
+            sil = self.silhouette_contacts  # (B, max_blocs)
+            has_contact = self.contact_matrix > 0  # (B, max_blocs, max_blocs)
+
+            # outer product of silhouette statuses paired with lateral contact
+            mutual_sil = sil[:, :, None] & sil[:, None, :]
+            return mutual_sil & has_contact
+
+        @cached_property
+        def diagonal_contact_matrix(self) -> np.ndarray:
+            """Diagonal contact between blocs."""
+            B, max_blocs = self.areas.shape
+            diag_adj = np.zeros((B, max_blocs, max_blocs), dtype=np.int32)
+
+            # diagonal directions: top-right (1, 1) and top-left (1, -1)
+            for di, dj in [(1, 1), (1, -1)]:
+                u_slice, v_slice = slice_in_direction(self.id_arrs, di, dj)
+                valid = (u_slice != -1) & (v_slice != -1) & (u_slice != v_slice)
+
+                for b in range(B):
+                    valid_b = valid[b]
+                    if not np.any(valid_b):
+                        continue
+                    u = u_slice[b][valid_b]
+                    v = v_slice[b][valid_b]
+
+                    np.add.at(diag_adj[b], (u, v), 1)
+                    np.add.at(diag_adj[b], (v, u), 1)
+
+            return diag_adj
 
 
     def __init__(self, imgs: list[Image.Image], names=None, group_ids=None, max_palette_size: int=32):
@@ -245,11 +484,10 @@ class SpriteCorpus:
         )
 
     def _compute_blocs(self, structure=EIGHT_CONNECTIVITY):
-        self.bloc_id_arrs = np.full_like(self.palette_id_arrs, -1, dtype=np.int32)
+        bloc_id_arrs = np.full_like(self.palette_id_arrs, -1, dtype=np.int32)
         bloc_counts = []
         areas = []
         palette_ids = []
-        #batch_rgbs = []
 
         for b in range(self.corpus_size):
             # palette of this batch
@@ -260,12 +498,10 @@ class SpriteCorpus:
                 bloc_counts.append(0)
                 areas.append(np.array([], dtype=np.int32))
                 palette_ids.append(np.array([], dtype=np.int32))
-                #batch_rgbs.append(np.zeros((0, 3), dtype=np.uint8))
                 continue
 
             b_areas = []
             b_palette_ids = []
-            # b_rgbs = []
             bloc_id_counter = 0
 
             for c_id in range(color_count):
@@ -276,7 +512,7 @@ class SpriteCorpus:
 
                 # fill out bloc id array with all blocs of this color
                 valid_pixels = labeled_mask > 0
-                self.bloc_id_arrs[b][valid_pixels] = labeled_mask[valid_pixels] - 1 + bloc_id_counter
+                bloc_id_arrs[b][valid_pixels] = labeled_mask[valid_pixels] - 1 + bloc_id_counter
 
                 # compute pixel counts (area) for each bloc of this color
                 c_bloc_areas = ndimage.sum_labels(
@@ -285,7 +521,6 @@ class SpriteCorpus:
 
                 b_areas.append(c_bloc_areas)
                 b_palette_ids.append(np.full(c_bloc_count, c_id, dtype=np.int32))
-                #b_rgbs.append(np.tile(self.palettes.rgbs[b, c_id], (num_features, 1)))
 
                 bloc_id_counter += c_bloc_count
 
@@ -298,29 +533,24 @@ class SpriteCorpus:
                 np.concatenate(b_palette_ids)
                 if b_palette_ids else np.array([], dtype=np.int32)
             )
-            #batch_rgbs.append(
-            #    np.vstack(b_rgbs)
-            #    if b_rgbs else np.zeros((0, 3), dtype=np.uint8)
-            #)
 
         # pad data to dense fixed-shape 2D/3D NumPy arrays (B, MAX_BLOCS)
         max_blocs = max(np.max(bloc_counts), 1)
         areas_padded = np.zeros((self.corpus_size, max_blocs), dtype=np.int32)
         palette_ids_padded = np.full((self.corpus_size, max_blocs), -1, dtype=np.int32)
-        #rgbs_padded = np.zeros((B, max_blocs, 3), dtype=np.uint8)
 
         for b in range(self.corpus_size):
             n = bloc_counts[b]
             if n > 0:
                 areas_padded[b, :n] = areas[b]
                 palette_ids_padded[b, :n] = palette_ids[b]
-                #rgbs_padded[b, :n] = batch_rgbs[b]
 
         self.blocs = self.BlocCorpus(
+            palettes=self.palettes,
+            id_arrs=bloc_id_arrs,
             counts=bloc_counts,
             areas=areas_padded,
-            palette_ids=palette_ids_padded,
-            #rgbs=rgbs_padded
+            palette_ids=palette_ids_padded
         )
 
 
